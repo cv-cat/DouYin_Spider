@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import os
 import pathlib
 import re
 import time
@@ -25,6 +26,20 @@ from builder.params import Params
 from builder.proto import ProtoBuilder
 from utils.fingerprint import get_profile
 from utils.dy_util import splice_url, generate_a_bogus, generate_msToken, trans_cookies, generate_a_bogus_pure
+from utils.im_wire import (
+    IMWireError,
+    as_int,
+    as_list,
+    as_text,
+    build_im_envelope,
+    nested,
+    parse_chat_message,
+    parse_im_response,
+    parse_proto,
+    pb_int,
+    pb_msg,
+    pb_str,
+)
 
 # a_bogus 签名里内嵌 (aid, page_id)，按子域取值，走 live 域的接口必须显式指定
 LIVE_HOST = 'live.douyin.com'
@@ -2203,6 +2218,450 @@ class DouyinAPI:
             }
         except Exception:
             return None
+
+    @staticmethod
+    def _private_name_cache_path(cache_path=None) -> pathlib.Path:
+        """返回私聊昵称缓存文件路径。"""
+        if cache_path:
+            return pathlib.Path(cache_path).expanduser()
+        return pathlib.Path(__file__).resolve().parents[1] / 'datas' / 'private_user_names.json'
+
+    @staticmethod
+    def _load_private_name_cache(cache_path=None) -> dict[str, str]:
+        """读取 sec_uid 到昵称的本地缓存。"""
+        path = DouyinAPI._private_name_cache_path(cache_path)
+        try:
+            payload = json.loads(path.read_text(encoding='utf-8'))
+        except (FileNotFoundError, OSError, TypeError, ValueError, json.JSONDecodeError):
+            return {}
+        if not isinstance(payload, dict):
+            return {}
+        return {
+            str(sec_uid): str(nickname).strip()
+            for sec_uid, nickname in payload.items()
+            if str(sec_uid).strip() and str(nickname).strip()
+        }
+
+    @staticmethod
+    def _save_private_name_cache(name_cache, cache_path=None):
+        """原子写入 sec_uid 到昵称的本地缓存。"""
+        path = DouyinAPI._private_name_cache_path(cache_path)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_name(f'{path.name}.tmp')
+            temporary.write_text(
+                json.dumps(name_cache, ensure_ascii=False, indent=2) + '\n',
+                encoding='utf-8',
+            )
+            temporary.replace(path)
+        except OSError as exc:
+            logger.debug('保存私聊昵称缓存失败：{}', exc)
+
+    @staticmethod
+    def get_im_user_info(auth, sec_uids, **kwargs) -> dict[str, dict]:
+        """批量获取私信用户公开资料，只读返回 sec_uid 到资料的映射。"""
+        unique_sec_uids = []
+        seen = set()
+        for sec_uid in sec_uids or []:
+            sec_uid = str(sec_uid or '').strip()
+            if sec_uid and sec_uid not in seen:
+                seen.add(sec_uid)
+                unique_sec_uids.append(sec_uid)
+        if not unique_sec_uids:
+            return {}
+
+        url = "https://www.douyin.com/aweme/v1/web/im/user/info/"
+        headers = HeaderBuilder().build(HeaderType.FORM)
+        headers.set_referer('https://www.douyin.com/chat?isPopup=1')
+        headers.set_header('origin', 'https://www.douyin.com')
+        response = requests.post(
+            url,
+            headers=headers.get(),
+            cookies=auth.cookie,
+            data={'sec_user_ids': json.dumps(unique_sec_uids, ensure_ascii=False)},
+            verify=False,
+            timeout=kwargs.get('timeout', 30),
+        )
+        if response.status_code != 200:
+            raise RuntimeError(f'获取私信用户资料失败: HTTP {response.status_code}')
+        check_risk_response(response)
+        payload = response.json()
+        if payload.get('status_code', 0):
+            raise RuntimeError(
+                f"获取私信用户资料失败: {payload.get('status_code')} {payload.get('status_msg', '')}".strip()
+            )
+        result = {}
+        for user in payload.get('data') or []:
+            if isinstance(user, dict) and user.get('sec_uid'):
+                result[str(user['sec_uid'])] = user
+        return result
+
+    @staticmethod
+    def list_private_conversations(auth, **kwargs) -> list[dict]:
+        """获取当前账号的私信会话列表，只读，不标记已读。"""
+        url = "https://imapi.douyin.com/v1/message/get_message_by_init"
+        request_body = pb_int(2, 0, always=True)
+        payload = build_im_envelope(2043, 1, request_body)
+        headers = HeaderBuilder().build(HeaderType.PROTOBUF)
+        headers.set_header('referer', 'https://www.douyin.com/')
+        headers.set_header('origin', 'https://www.douyin.com')
+        response = requests.post(
+            url,
+            headers=headers.get(),
+            cookies=auth.cookie,
+            data=payload,
+            verify=False,
+            timeout=kwargs.get('timeout', 60),
+        )
+        if response.status_code != 200:
+            raise RuntimeError(f'获取私信会话列表失败: HTTP {response.status_code}')
+        try:
+            body = parse_im_response(response.content, 2043)
+        except IMWireError as exc:
+            raise RuntimeError(f'获取私信会话列表失败: {exc}') from exc
+
+        conversations = []
+        resolve_names = kwargs.get('resolve_names', True)
+        try:
+            own_uid = int(auth.get_uid() or 0)
+        except Exception:
+            own_uid = 0
+        for raw_entry in as_list(body.get(1)):
+            if not isinstance(raw_entry, bytes):
+                continue
+            try:
+                entry = parse_proto(raw_entry)
+            except IMWireError:
+                continue
+            core = nested(entry, 1)
+            if core is None:
+                continue
+            conversation = {
+                'conversation_id': as_text(core, 1),
+                'conversation_short_id': as_int(core, 2),
+                'conversation_type': as_int(core, 3),
+                'ticket': as_text(core, 4),
+                'name': as_text(core, 5),
+                'owner_uid': 0,
+                'owner_sec_uid': '',
+                'peer_sec_uid': '',
+                'nickname': '',
+                'participants': [],
+                'last_messages': [],
+            }
+            # 私聊的字段 6 是嵌套的参与者列表，不能直接按 UTF-8 文本读取。
+            # 每个参与者对象的字段 1 是数字 uid，字段 5 是 sec_uid。
+            participant_block = nested(core, 6)
+            if participant_block is not None:
+                for raw_participant in as_list(participant_block.get(1)):
+                    if not isinstance(raw_participant, bytes):
+                        continue
+                    try:
+                        participant = parse_proto(raw_participant)
+                    except IMWireError:
+                        continue
+                    conversation['participants'].append({
+                        'uid': as_int(participant, 1),
+                        'sec_uid': as_text(participant, 5),
+                    })
+            metadata = nested(core, 50)
+            if metadata is not None:
+                conversation['name'] = (
+                    as_text(metadata, 5)
+                    or as_text(metadata, 6)
+                    or conversation['name']
+                )
+                conversation['owner_uid'] = as_int(metadata, 12)
+                conversation['owner_sec_uid'] = as_text(metadata, 13)
+            if conversation['conversation_type'] == 1:
+                # 单聊字段里通常没有直接可显示的昵称。先排除会话属主，
+                # 再用对方 sec_uid 请求公开用户资料，读取 nickname。
+                if own_uid:
+                    # 私聊参与者中，uid 不等于当前账号 uid 的对象才是对方。
+                    peer_candidates = [
+                        participant['sec_uid']
+                        for participant in conversation['participants']
+                        if participant['uid'] != own_uid and participant['sec_uid']
+                    ]
+                else:
+                    # 无法读取当前账号 uid 时，metadata 中的 owner_sec_uid 通常就是对方。
+                    peer_candidates = [conversation['owner_sec_uid']] if conversation['owner_sec_uid'] else []
+                    if not peer_candidates:
+                        peer_candidates = [
+                            participant['sec_uid']
+                            for participant in conversation['participants']
+                            if participant['sec_uid']
+                        ]
+                peer_sec_uid = peer_candidates[0] if peer_candidates else ''
+                conversation['peer_sec_uid'] = peer_sec_uid
+                # 名称稍后通过私信专用批量接口一次性补齐，避免逐个请求触发风控。
+                conversation['nickname'] = ''
+                name = conversation['name']
+                if not name or '\ufffd' in name or '\x08' in name:
+                    conversation['name'] = f'私聊用户 {peer_sec_uid}' if peer_sec_uid else '私聊用户'
+            for raw_message in as_list(entry.get(2)):
+                if isinstance(raw_message, bytes):
+                    try:
+                        conversation['last_messages'].append(parse_chat_message(raw_message))
+                    except IMWireError:
+                        continue
+            conversations.append(conversation)
+
+        if resolve_names:
+            cache_path = kwargs.get('name_cache_path')
+            name_cache = DouyinAPI._load_private_name_cache(cache_path)
+            peer_sec_uids = [
+                conversation['peer_sec_uid']
+                for conversation in conversations
+                if conversation.get('conversation_type') == 1 and conversation.get('peer_sec_uid')
+            ]
+            missing_sec_uids = [
+                sec_uid for sec_uid in dict.fromkeys(peer_sec_uids)
+                if sec_uid not in name_cache
+            ]
+            if missing_sec_uids:
+                try:
+                    user_profiles = DouyinAPI.get_im_user_info(
+                        auth,
+                        missing_sec_uids,
+                        timeout=kwargs.get('timeout', 30),
+                    )
+                    for sec_uid, user in user_profiles.items():
+                        nickname = str(user.get('nickname') or '').strip()
+                        if nickname:
+                            name_cache[sec_uid] = nickname
+                    DouyinAPI._save_private_name_cache(name_cache, cache_path)
+                except Exception as exc:
+                    logger.debug('批量获取私聊用户昵称失败：{}', exc)
+            for conversation in conversations:
+                peer_sec_uid = conversation.get('peer_sec_uid', '')
+                nickname = name_cache.get(peer_sec_uid, '')
+                conversation['nickname'] = nickname
+                if nickname:
+                    conversation['name'] = nickname
+        return conversations
+
+    @staticmethod
+    def get_private_history(
+        auth,
+        conversation_id: str,
+        conversation_short_id: int,
+        conversation_type: int = 1,
+        cursor: int = 0,
+        count: int = 50,
+        **kwargs,
+    ) -> tuple[list[dict], int]:
+        """获取指定私信会话的一页历史消息，只读，不标记已读。"""
+        count = max(1, min(int(count), 50))
+        request_body = b''.join((
+            pb_str(1, conversation_id),
+            pb_int(2, conversation_type, always=True),
+            pb_int(3, conversation_short_id, always=True),
+            pb_int(4, 1, always=True),
+            pb_int(5, cursor, always=True),
+            pb_int(6, count, always=True),
+        ))
+        url = "https://imapi.douyin.com/v1/message/get_by_conversation"
+        payload = build_im_envelope(301, 0, request_body)
+        headers = HeaderBuilder().build(HeaderType.PROTOBUF)
+        headers.set_header('referer', 'https://www.douyin.com/chat?isPopup=1')
+        headers.set_header('origin', 'https://www.douyin.com')
+        response = requests.post(
+            url,
+            headers=headers.get(),
+            cookies=auth.cookie,
+            data=payload,
+            verify=False,
+            timeout=kwargs.get('timeout', 30),
+        )
+        if response.status_code != 200:
+            raise RuntimeError(f'获取私信历史记录失败: HTTP {response.status_code}')
+        try:
+            body = parse_im_response(response.content, 301)
+        except IMWireError as exc:
+            raise RuntimeError(f'获取私信历史记录失败: {exc}') from exc
+        messages = []
+        for raw_message in as_list(body.get(1)):
+            if isinstance(raw_message, bytes):
+                try:
+                    messages.append(parse_chat_message(raw_message))
+                except IMWireError:
+                    continue
+        return messages, as_int(body, 2)
+
+    @staticmethod
+    def _private_message_key(conversation_id, message):
+        """生成私信消息的稳定去重键。"""
+        server_message_id = message.get('server_message_id')
+        index_in_conversation = message.get('index_in_conversation')
+        if server_message_id or index_in_conversation:
+            return (
+                'message',
+                str(conversation_id),
+                server_message_id,
+                index_in_conversation,
+            )
+        # 本地生成的作品链接不参与去重，避免与远端原消息不匹配。
+        original = {k: v for k, v in message.items() if k not in ('video_url', 'aweme_url')}
+        return (
+            'content',
+            json.dumps(original, ensure_ascii=False, sort_keys=True, default=str),
+        )
+
+    @staticmethod
+    def _add_private_aweme_url(message):
+        """为视频、图文、评论和其他作品分享卡片补充作品页链接。"""
+        content = message.get('content')
+        message_type = message.get('message_type')
+        if not isinstance(content, dict) or message_type not in (8, 77, 105, 110):
+            return
+
+        item_id = content.get('itemId')
+        if message_type == 110:
+            item_id = content.get('item_id')
+            aweme_info = content.get('aweme_info')
+            if not item_id and isinstance(aweme_info, dict):
+                item_id = aweme_info.get('item_id')
+        item_id = str(item_id).strip()
+        if not re.fullmatch(r'[1-9][0-9]*', item_id):
+            return
+
+        # 评论卡片的 media_type 指向原作品；类型不明时使用通用详情页。
+        media_type = str(content.get('media_type')) if message_type == 105 else None
+        if message_type == 8 or media_type == '1':
+            path = f'video/{item_id}'
+        elif message_type == 77 or media_type == '2':
+            path = f'note/{item_id}'
+        else:
+            path = f'discover?modal_id={item_id}'
+        message['aweme_url'] = f'{DouyinAPI.douyin_url}/{path}'
+        message.pop('video_url', None)
+
+    @staticmethod
+    def _private_message_sort_key(message):
+        """生成私信消息的时间排序键。"""
+        return (
+            message.get('timestamp_ms')
+            if isinstance(message.get('timestamp_ms'), (int, float))
+            else float('inf'),
+            message.get('index_in_conversation')
+            if isinstance(message.get('index_in_conversation'), (int, float))
+            else float('inf'),
+            message.get('server_message_id')
+            if isinstance(message.get('server_message_id'), (int, float))
+            else float('inf'),
+        )
+
+    @staticmethod
+    def _load_private_history(output_path):
+        """读取已有的私信历史文件；文件不存在或格式错误时返回空列表。"""
+        try:
+            with open(output_path, 'r', encoding='utf-8') as file:
+                messages = json.load(file)
+        except (FileNotFoundError, OSError, TypeError, ValueError, json.JSONDecodeError):
+            return []
+        return [message for message in messages if isinstance(message, dict)] if isinstance(messages, list) else []
+
+    @staticmethod
+    def _write_private_history(output_path, messages):
+        """将私信历史消息写入 JSON 文件。"""
+        output = os.path.abspath(output_path)
+        os.makedirs(os.path.dirname(output), exist_ok=True)
+        with open(output, 'w', encoding='utf-8') as file:
+            json.dump(messages, file, ensure_ascii=False, indent=2)
+
+    @staticmethod
+    def _private_recent_output_path(output_path, days):
+        """生成最近天数筛选结果的默认路径。"""
+        output = pathlib.Path(output_path)
+        name, separator, short_id = output.stem.rpartition('__')
+        if separator and short_id:
+            filename = f'{name}__recent_{days}d__{short_id}{output.suffix}'
+        else:
+            filename = f'{output.stem}__recent_{days}d{output.suffix}'
+        return str(output.with_name(filename))
+
+    @staticmethod
+    def export_private_history(
+        auth,
+        conversation_id: str,
+        conversation_short_id: int,
+        output_path: str,
+        conversation_type: int = 1,
+        max_pages: int = 20,
+        count: int = 50,
+        days: int | None = None,
+        recent_output_path: str | None = None,
+        **kwargs,
+    ) -> list[dict]:
+        """增量导出指定会话历史消息，可将最近天数另存为独立文件，只读。"""
+        if days is not None:
+            days = int(days)
+            if days < 1:
+                raise ValueError('days 必须是大于等于 1 的整数')
+            cutoff_ms = int((time.time() - days * 24 * 60 * 60) * 1000)
+        else:
+            cutoff_ms = None
+
+        max_pages = max(1, int(max_pages))
+        count = max(1, min(int(count), 50))
+        output = os.path.abspath(output_path)
+        history = DouyinAPI._load_private_history(output)
+        known_keys = {
+            DouyinAPI._private_message_key(conversation_id, message)
+            for message in history
+            if isinstance(message, dict)
+        }
+        new_messages = []
+        cursor = 0
+
+        for _ in range(max_pages):
+            page, next_cursor = DouyinAPI.get_private_history(
+                auth,
+                conversation_id,
+                conversation_short_id,
+                conversation_type=conversation_type,
+                cursor=cursor,
+                count=count,
+                **kwargs,
+            )
+            page_new = []
+            for message in page:
+                if not isinstance(message, dict):
+                    continue
+                message_key = DouyinAPI._private_message_key(conversation_id, message)
+                if message_key not in known_keys:
+                    known_keys.add(message_key)
+                    page_new.append(message)
+            new_messages.extend(page_new)
+
+            # 已有历史文件时，最新页没有新消息，说明本地已经追上远端，
+            # 无需继续请求更早的页面。
+            if history and not page_new:
+                break
+            if not page or not next_cursor or next_cursor == cursor:
+                break
+            cursor = next_cursor
+
+        history.extend(new_messages)
+        # 合并后统一处理，已有历史无需重新拉取。
+        for message in history:
+            DouyinAPI._add_private_aweme_url(message)
+        history.sort(key=DouyinAPI._private_message_sort_key)
+        DouyinAPI._write_private_history(output, history)
+
+        if cutoff_ms is None:
+            return history
+
+        recent_messages = [
+            message for message in history
+            if isinstance(message.get('timestamp_ms'), (int, float))
+            and message['timestamp_ms'] >= cutoff_ms
+        ]
+        if recent_output_path is None:
+            recent_output_path = DouyinAPI._private_recent_output_path(output, days)
+        DouyinAPI._write_private_history(recent_output_path, recent_messages)
+        return recent_messages
 
     @staticmethod
     def get_identity_security_token(auth, force=False, **kwargs):
