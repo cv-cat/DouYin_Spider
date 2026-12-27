@@ -8,6 +8,7 @@ import time
 import traceback
 import urllib
 import uuid
+from tempfile import NamedTemporaryFile
 
 from utils import http_client as requests
 requests.packages.urllib3.disable_warnings()
@@ -34,6 +35,7 @@ from utils.im_wire import (
     build_im_envelope,
     nested,
     parse_chat_message,
+    parse_content,
     parse_im_response,
     parse_proto,
     pb_int,
@@ -114,6 +116,15 @@ def check_risk_response(resp):
         f"logid={resp.headers.get('X-Tt-Logid')}")
 
 
+def recent_history_path(output_path, days):
+    """生成最近 N 天的独立文件名，保留会话短 ID 后缀。"""
+    path = pathlib.Path(output_path)
+    name, separator, short_id = path.stem.rpartition('__')
+    if separator and short_id:
+        return path.with_name(f'{name}__recent_{days}d__{short_id}{path.suffix}')
+    return path.with_name(f'{path.stem}__recent_{days}d{path.suffix}')
+
+
 def parse_aweme_id(url: str):
     """从作品链接里取 aweme_id，并归一化成 /video/ 形式的 referer。
 
@@ -145,7 +156,37 @@ class DouyinAPI:
     IM_SHARE_WEB = 26
     IM_SHARE_USER = 25
     IM_FILE = 6
+    IM_SHARE_LIVE = 21
+    IM_SHARE_COMMENT = 105
+    IM_DYNAMIC_CARD = 110
+    IM_SHARE_ARTICLE = 168
+    IM_READ_RECEIPT = 50001
 
+    _HISTORY_TYPE_NAMES = {
+        IM_BIG_EMOJI: '大表情',
+        IM_FILE: '文件',
+        IM_TEXT: '文本',
+        IM_SHARE_AWEME: '视频分享',
+        IM_VOICE: '语音',
+        IM_SHARE_LIVE: '直播间分享',
+        IM_SHARE_USER: '用户主页分享',
+        IM_SHARE_WEB: '网页分享',
+        IM_STORY_PICTURE: '图片',
+        IM_STORY_VIDEO: '视频',
+        IM_SHARE_PHOTOS: '图文分享',
+        IM_SHARE_COMMENT: '评论分享',
+        IM_ENCRYPT_VOICE: '加密语音',
+        IM_DYNAMIC_CARD: '动态卡片',
+        IM_SHARE_ARTICLE: '文章分享',
+        IM_READ_RECEIPT: '已读通知',
+    }
+    _WORK_LINK_TYPES = (IM_SHARE_AWEME, IM_SHARE_PHOTOS, IM_SHARE_COMMENT, IM_DYNAMIC_CARD)
+    _HISTORY_HEADER_FIELDS = (
+        'conversation_id', 'conversation_type', 'server_message_id',
+        'index_in_conversation', 'conversation_short_id',
+        'message_type', 'message_type_name', 'aweme_url',
+        'sender_uid', 'sender_sec_uid', 'sender_nickname', 'is_self', 'timestamp_ms',
+    )
 
     @staticmethod
     def get_user_all_work_info(auth, user_url: str, **kwargs) -> list:
@@ -2239,7 +2280,7 @@ class DouyinAPI:
         return {
             str(sec_uid): str(nickname).strip()
             for sec_uid, nickname in payload.items()
-            if str(sec_uid).strip() and str(nickname).strip()
+            if sec_uid.strip() and isinstance(nickname, str) and nickname.strip()
         }
 
     @staticmethod
@@ -2297,6 +2338,39 @@ class DouyinAPI:
         return result
 
     @staticmethod
+    def _resolve_private_names(auth, sec_uids, *, name_cache_path=None, timeout=30):
+        """私聊列表和历史导出共享昵称缓存；按批补齐缺失的用户。"""
+        unique = dict.fromkeys(uid for uid in sec_uids if uid)
+        if not unique:
+            return {}
+        names = DouyinAPI._load_private_name_cache(name_cache_path)
+        missing = [uid for uid in unique if uid not in names]
+        updated = False
+        for start in range(0, len(missing), 50):
+            batch = missing[start:start + 50]
+            try:
+                profiles = DouyinAPI.get_im_user_info(auth, batch, timeout=timeout)
+            except Exception as exc:
+                logger.debug('批量获取私信昵称失败：{}', type(exc).__name__)
+                continue
+            for uid in batch:
+                nickname = str(profiles.get(uid, {}).get('nickname') or '').strip()
+                if nickname:
+                    names[uid] = nickname
+                    updated = True
+        if updated:
+            DouyinAPI._save_private_name_cache(names, name_cache_path)
+        return names
+
+    @staticmethod
+    def _private_own_uid(auth):
+        try:
+            uid = int(auth.get_uid() or 0)
+        except Exception:
+            return None
+        return uid if uid > 0 else None
+
+    @staticmethod
     def list_private_conversations(auth, **kwargs) -> list[dict]:
         """获取当前账号的私信会话列表，只读，不标记已读。"""
         url = "https://imapi.douyin.com/v1/message/get_message_by_init"
@@ -2322,10 +2396,7 @@ class DouyinAPI:
 
         conversations = []
         resolve_names = kwargs.get('resolve_names', True)
-        try:
-            own_uid = int(auth.get_uid() or 0)
-        except Exception:
-            own_uid = 0
+        own_uid = DouyinAPI._private_own_uid(auth)
         for raw_entry in as_list(body.get(1)):
             if not isinstance(raw_entry, bytes):
                 continue
@@ -2408,31 +2479,15 @@ class DouyinAPI:
             conversations.append(conversation)
 
         if resolve_names:
-            cache_path = kwargs.get('name_cache_path')
-            name_cache = DouyinAPI._load_private_name_cache(cache_path)
             peer_sec_uids = [
                 conversation['peer_sec_uid']
                 for conversation in conversations
                 if conversation.get('conversation_type') == 1 and conversation.get('peer_sec_uid')
             ]
-            missing_sec_uids = [
-                sec_uid for sec_uid in dict.fromkeys(peer_sec_uids)
-                if sec_uid not in name_cache
-            ]
-            if missing_sec_uids:
-                try:
-                    user_profiles = DouyinAPI.get_im_user_info(
-                        auth,
-                        missing_sec_uids,
-                        timeout=kwargs.get('timeout', 30),
-                    )
-                    for sec_uid, user in user_profiles.items():
-                        nickname = str(user.get('nickname') or '').strip()
-                        if nickname:
-                            name_cache[sec_uid] = nickname
-                    DouyinAPI._save_private_name_cache(name_cache, cache_path)
-                except Exception as exc:
-                    logger.debug('批量获取私聊用户昵称失败：{}', exc)
+            name_cache = DouyinAPI._resolve_private_names(
+                auth, peer_sec_uids, name_cache_path=kwargs.get('name_cache_path'),
+                timeout=kwargs.get('timeout', 30),
+            )
             for conversation in conversations:
                 peer_sec_uid = conversation.get('peer_sec_uid', '')
                 nickname = name_cache.get(peer_sec_uid, '')
@@ -2490,6 +2545,17 @@ class DouyinAPI:
         return messages, as_int(body, 2)
 
     @staticmethod
+    def _history_message(message):
+        """导出和去重使用同一结构；兼容仅有原始正文的旧记录。"""
+        message = message.copy()
+        if 'content_raw' not in message:
+            return message
+        raw = message.pop('content_raw')
+        if 'content' not in message:
+            message['content'] = parse_content(raw)
+        return message
+
+    @staticmethod
     def _private_message_key(conversation_id, message):
         """生成私信消息的稳定去重键。"""
         server_message_id = message.get('server_message_id')
@@ -2501,23 +2567,24 @@ class DouyinAPI:
                 server_message_id,
                 index_in_conversation,
             )
-        # 本地生成的作品链接不参与去重，避免与远端原消息不匹配。
-        original = {k: v for k, v in message.items() if k not in ('video_url', 'aweme_url')}
+        # 本地补充的链接和发送者信息不参与去重。
+        local_fields = ('video_url', 'aweme_url', 'message_type_name', 'sender_nickname', 'is_self')
+        original = {k: v for k, v in message.items() if k not in local_fields}
         return (
             'content',
             json.dumps(original, ensure_ascii=False, sort_keys=True, default=str),
         )
 
-    @staticmethod
-    def _add_private_aweme_url(message):
+    @classmethod
+    def _add_private_aweme_url(cls, message):
         """为视频、图文、评论和其他作品分享卡片补充作品页链接。"""
         content = message.get('content')
         message_type = message.get('message_type')
-        if not isinstance(content, dict) or message_type not in (8, 77, 105, 110):
+        if not isinstance(content, dict) or message_type not in cls._WORK_LINK_TYPES:
             return
 
         item_id = content.get('itemId')
-        if message_type == 110:
+        if message_type == cls.IM_DYNAMIC_CARD:
             item_id = content.get('item_id')
             aweme_info = content.get('aweme_info')
             if not item_id and isinstance(aweme_info, dict):
@@ -2527,15 +2594,26 @@ class DouyinAPI:
             return
 
         # 评论卡片的 media_type 指向原作品；类型不明时使用通用详情页。
-        media_type = str(content.get('media_type')) if message_type == 105 else None
-        if message_type == 8 or media_type == '1':
+        media_type = str(content.get('media_type')) if message_type == cls.IM_SHARE_COMMENT else None
+        if message_type == cls.IM_SHARE_AWEME or media_type == '1':
             path = f'video/{item_id}'
-        elif message_type == 77 or media_type == '2':
+        elif message_type == cls.IM_SHARE_PHOTOS or media_type == '2':
             path = f'note/{item_id}'
         else:
             path = f'discover?modal_id={item_id}'
-        message['aweme_url'] = f'{DouyinAPI.douyin_url}/{path}'
+        message['aweme_url'] = f'{cls.douyin_url}/{path}'
         message.pop('video_url', None)
+
+    @classmethod
+    def _format_history_message(cls, message):
+        """固定消息头的顺序，保留未知字段和原始附件，把正文放在最后。"""
+        kind = message.get('message_type')
+        message['message_type_name'] = cls._HISTORY_TYPE_NAMES.get(kind) if isinstance(kind, int) else None
+        ordered = {key: message[key] for key in cls._HISTORY_HEADER_FIELDS if key in message}
+        ordered.update(message)
+        if 'content' in ordered:
+            ordered['content'] = ordered.pop('content')
+        return ordered
 
     @staticmethod
     def _private_message_sort_key(message):
@@ -2554,32 +2632,34 @@ class DouyinAPI:
 
     @staticmethod
     def _load_private_history(output_path):
-        """读取已有的私信历史文件；文件不存在或格式错误时返回空列表。"""
+        """只有文件不存在时才从空历史开始，读取失败时禁止覆盖。"""
         try:
-            with open(output_path, 'r', encoding='utf-8') as file:
+            with open(output_path, encoding='utf-8') as file:
                 messages = json.load(file)
-        except (FileNotFoundError, OSError, TypeError, ValueError, json.JSONDecodeError):
+        except FileNotFoundError:
             return []
-        return [message for message in messages if isinstance(message, dict)] if isinstance(messages, list) else []
+        except (OSError, ValueError) as exc:
+            raise ValueError(f'无法读取累计历史，已停止导出，请检查文件 {output_path}') from exc
+        if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+            raise ValueError(f'累计历史必须是消息对象数组，已停止导出，请检查文件 {output_path}')
+        return messages
 
     @staticmethod
     def _write_private_history(output_path, messages):
-        """将私信历史消息写入 JSON 文件。"""
-        output = os.path.abspath(output_path)
-        os.makedirs(os.path.dirname(output), exist_ok=True)
-        with open(output, 'w', encoding='utf-8') as file:
-            json.dump(messages, file, ensure_ascii=False, indent=2)
-
-    @staticmethod
-    def _private_recent_output_path(output_path, days):
-        """生成最近天数筛选结果的默认路径。"""
-        output = pathlib.Path(output_path)
-        name, separator, short_id = output.stem.rpartition('__')
-        if separator and short_id:
-            filename = f'{name}__recent_{days}d__{short_id}{output.suffix}'
-        else:
-            filename = f'{output.stem}__recent_{days}d{output.suffix}'
-        return str(output.with_name(filename))
+        """在目标目录写完临时文件后原子替换，失败时保留原文件。"""
+        path = pathlib.Path(output_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as file:
+                temporary = pathlib.Path(file.name)
+                json.dump(messages, file, ensure_ascii=False, indent=2)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     @staticmethod
     def export_private_history(
@@ -2603,19 +2683,13 @@ class DouyinAPI:
         else:
             cutoff_ms = None
 
-        max_pages = max(1, int(max_pages))
-        count = max(1, min(int(count), 50))
-        output = os.path.abspath(output_path)
-        history = DouyinAPI._load_private_history(output)
-        known_keys = {
-            DouyinAPI._private_message_key(conversation_id, message)
-            for message in history
-            if isinstance(message, dict)
-        }
-        new_messages = []
+        output = pathlib.Path(output_path).absolute()
+        history = [DouyinAPI._history_message(m) for m in DouyinAPI._load_private_history(output)]
+        had_history = bool(history)
+        known_keys = {DouyinAPI._private_message_key(conversation_id, m) for m in history}
         cursor = 0
 
-        for _ in range(max_pages):
+        for _ in range(max(1, int(max_pages))):
             page, next_cursor = DouyinAPI.get_private_history(
                 auth,
                 conversation_id,
@@ -2625,43 +2699,54 @@ class DouyinAPI:
                 count=count,
                 **kwargs,
             )
-            page_new = []
+            before = len(history)
             for message in page:
                 if not isinstance(message, dict):
                     continue
+                message = DouyinAPI._history_message(message)
                 message_key = DouyinAPI._private_message_key(conversation_id, message)
                 if message_key not in known_keys:
                     known_keys.add(message_key)
-                    page_new.append(message)
-            new_messages.extend(page_new)
+                    history.append(message)
 
-            # 已有历史文件时，最新页没有新消息，说明本地已经追上远端，
-            # 无需继续请求更早的页面。
-            if history and not page_new:
+            # 仅增量同步时遇到整页重复才提前停止，首次导出仍继续向前翻页。
+            if had_history and len(history) == before:
                 break
             if not page or not next_cursor or next_cursor == cursor:
                 break
             cursor = next_cursor
 
-        history.extend(new_messages)
-        # 合并后统一处理，已有历史无需重新拉取。
-        for message in history:
+        names = {}
+        if kwargs.get('resolve_names', True):
+            names = DouyinAPI._resolve_private_names(
+                auth, (m.get('sender_sec_uid') for m in history if not m.get('sender_nickname')),
+                name_cache_path=kwargs.get('name_cache_path'), timeout=kwargs.get('timeout', 30),
+            )
+        own_uid = DouyinAPI._private_own_uid(auth) if history else None
+        for i, message in enumerate(history):
+            if not message.get('sender_nickname'):
+                message['sender_nickname'] = names.get(message.get('sender_sec_uid'))
+            sender_uid = str(message.get('sender_uid') or '')
+            if own_uid and sender_uid.isdecimal() and int(sender_uid) > 0:
+                message['is_self'] = int(sender_uid) == own_uid
+            else:
+                message.setdefault('is_self', None)
             DouyinAPI._add_private_aweme_url(message)
+            history[i] = DouyinAPI._format_history_message(message)
         history.sort(key=DouyinAPI._private_message_sort_key)
+
+        selected = history
+        if cutoff_ms is not None:
+            selected = [
+                m for m in history
+                if isinstance(m.get('timestamp_ms'), (int, float)) and m['timestamp_ms'] >= cutoff_ms
+            ]
+
         DouyinAPI._write_private_history(output, history)
-
-        if cutoff_ms is None:
-            return history
-
-        recent_messages = [
-            message for message in history
-            if isinstance(message.get('timestamp_ms'), (int, float))
-            and message['timestamp_ms'] >= cutoff_ms
-        ]
-        if recent_output_path is None:
-            recent_output_path = DouyinAPI._private_recent_output_path(output, days)
-        DouyinAPI._write_private_history(recent_output_path, recent_messages)
-        return recent_messages
+        if cutoff_ms is not None:
+            recent = recent_output_path or recent_history_path(output, days)
+            DouyinAPI._write_private_history(recent, selected)
+        return selected
 
     @staticmethod
     def get_identity_security_token(auth, force=False, **kwargs):

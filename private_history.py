@@ -6,7 +6,7 @@ import os
 import pathlib
 import re
 
-from dy_apis.douyin_api import DouyinAPI
+from dy_apis.douyin_api import DouyinAPI, recent_history_path as recent_output_path
 from utils.common_util import load_env
 
 
@@ -17,7 +17,7 @@ def build_parser():
     parser.add_argument('--conversation-type', type=int, default=1, help='会话类型，默认 1')
     parser.add_argument('--max-pages', type=int, default=20, help='最多翻页数，默认 20')
     parser.add_argument('--count', type=int, default=50, help='每页消息数，最多 50')
-    parser.add_argument('--days', type=int, help='只导出最近几天的消息；交互选择会话时不指定则运行中询问')
+    parser.add_argument('--days', type=int, help='另存最近 N 天的消息，交互选择会话时可在运行中输入天数')
     parser.add_argument(
         '--output',
         help='显式指定 JSON 输出路径；不指定时按会话名称分别保存',
@@ -44,10 +44,12 @@ def choose_conversation(conversations):
         )
     choice = input('请输入要导出的会话序号：').strip()
     try:
-        selected = conversations[int(choice) - 1]
-    except (ValueError, IndexError) as exc:
+        index = int(choice)
+    except ValueError as exc:
         raise RuntimeError('会话序号无效') from exc
-    return selected
+    if not 1 <= index <= len(conversations):
+        raise RuntimeError(f'会话序号无效，请输入 1 到 {len(conversations)} 之间的整数')
+    return conversations[index - 1]
 
 
 def safe_filename(name):
@@ -58,42 +60,35 @@ def safe_filename(name):
     return name[:100] or '未命名会话'
 
 
-def conversation_output_path(conversation, output_dir):
-    """按会话名称和稳定 short_id 生成输出路径；同一会话优先复用已有文件。"""
+def conversation_output_path(conversation, output_dir, *, auth=None):
+    """优先按短 ID 复用累计文件。首次按 ID 导出才需要查询会话名称。"""
     directory = pathlib.Path(output_dir).expanduser()
     directory.mkdir(parents=True, exist_ok=True)
     short_id = str(conversation.get('conversation_short_id') or 'unknown')
-    existing = sorted(
-        path for path in directory.glob(f'*__{short_id}.json')
-        if not re.search(rf'__recent_\d+d__{re.escape(short_id)}\.json$', path.name)
-    )
-    if existing:
-        return existing[0]
-    name = safe_filename(conversation.get('name') or conversation.get('nickname') or '未命名会话')
+    for path in sorted(directory.glob(f'*__{short_id}.json')):
+        if path.is_file() and not re.search(r'__recent_\d+d$', path.stem.rpartition('__')[0]):
+            return path
+
+    if auth is not None:
+        for item in DouyinAPI.list_private_conversations(auth):
+            if (item.get('conversation_id') == conversation['conversation_id']
+                    and str(item.get('conversation_short_id')) == short_id):
+                conversation = item
+                break
+    name = safe_filename(conversation.get('name') or conversation.get('nickname'))
     return directory / f'{name}__{short_id}.json'
 
 
-def recent_output_path(output_path, days):
-    """生成最近天数筛选结果的独立输出路径。"""
-    output_path = pathlib.Path(output_path)
-    name, separator, short_id = output_path.stem.rpartition('__')
-    if separator and short_id:
-        filename = f'{name}__recent_{days}d__{short_id}{output_path.suffix}'
-    else:
-        filename = f'{output_path.stem}__recent_{days}d{output_path.suffix}'
-    return output_path.with_name(filename)
-
-
 def ask_days():
-    """交互询问要导出的最近天数；留空表示导出全部历史。"""
+    """交互询问要导出的最近天数；留空不按天数筛选。"""
     while True:
-        value = input('请输入要导出的最近天数（直接回车导出全部）：').strip()
+        value = input('请输入要导出的最近天数（直接回车不按天数筛选）：').strip()
         if not value:
             return None
         try:
             days = int(value)
         except ValueError:
-            print('请输入正整数，或直接按回车导出全部历史。')
+            print('请输入正整数，或直接按回车不按天数筛选。')
             continue
         if days < 1:
             print('天数必须是大于等于 1 的整数。')
@@ -106,57 +101,43 @@ def main():
     args = parser.parse_args()
     auth = load_env()
 
-    selected = None
     interactive = not args.conversation_id or args.short_id is None
     if interactive:
         conversations = DouyinAPI.list_private_conversations(auth)
-        selected = choose_conversation(conversations)
-        conversation_id = selected['conversation_id']
-        short_id = selected['conversation_short_id']
-        conversation_type = selected.get('conversation_type') or args.conversation_type
+        try:
+            selected = choose_conversation(conversations)
+        except RuntimeError as exc:
+            raise SystemExit(str(exc)) from exc
     else:
-        conversation_id = args.conversation_id
-        short_id = args.short_id
-        conversation_type = args.conversation_type
-        if not args.output:
-            conversations = DouyinAPI.list_private_conversations(auth)
-            selected = next(
-                (
-                    conversation for conversation in conversations
-                    if conversation.get('conversation_id') == conversation_id
-                    and int(conversation.get('conversation_short_id') or 0) == short_id
-                ),
-                None,
-            )
+        selected = {
+            'conversation_id': args.conversation_id,
+            'conversation_short_id': args.short_id,
+            'name': '私聊会话',
+        }
 
-    if interactive and args.days is None:
-        days = ask_days()
-    else:
-        days = args.days
-
+    days = ask_days() if interactive and args.days is None else args.days
     if args.output:
         output_path = pathlib.Path(args.output).expanduser()
     else:
-        selected = selected or {
-            'name': '私聊会话',
-            'conversation_short_id': short_id,
-        }
-        output_path = conversation_output_path(selected, args.output_dir)
+        output_path = conversation_output_path(selected, args.output_dir, auth=None if interactive else auth)
 
     recent_path = recent_output_path(output_path, days) if days else None
-    messages = DouyinAPI.export_private_history(
-        auth,
-        conversation_id,
-        short_id,
-        str(output_path),
-        conversation_type=conversation_type,
-        max_pages=args.max_pages,
-        count=args.count,
-        days=days,
-        recent_output_path=str(recent_path) if recent_path else None,
-    )
+    try:
+        messages = DouyinAPI.export_private_history(
+            auth,
+            selected['conversation_id'],
+            selected['conversation_short_id'],
+            str(output_path),
+            conversation_type=selected.get('conversation_type') or args.conversation_type,
+            max_pages=args.max_pages,
+            count=args.count,
+            days=days,
+            recent_output_path=str(recent_path) if recent_path else None,
+        )
+    except (ValueError, OSError) as exc:
+        raise SystemExit(f'私信导出失败：{exc}') from exc
     if days:
-        print(f'已更新完整历史：{os.path.abspath(output_path)}')
+        print(f'已更新累计历史：{os.path.abspath(output_path)}')
         print(f'已导出 {len(messages)} 条最近 {days} 天消息：{os.path.abspath(recent_path)}')
     else:
         print(f'已更新 {len(messages)} 条消息：{os.path.abspath(output_path)}')
