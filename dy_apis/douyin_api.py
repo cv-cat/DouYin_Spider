@@ -43,6 +43,7 @@ from utils.im_wire import (
     pb_str,
 )
 from utils.private_images import IMAGE_MESSAGE_TYPE, export_private_images, image_directory
+from utils.private_videos import VIDEO_MESSAGE_TYPE, export_private_videos, video_directory
 
 # a_bogus 签名里内嵌 (aid, page_id)，按子域取值，走 live 域的接口必须显式指定
 LIVE_HOST = 'live.douyin.com'
@@ -149,7 +150,7 @@ class DouyinAPI:
     IM_TEXT = 7
     IM_BIG_EMOJI = 5
     IM_STORY_PICTURE = IMAGE_MESSAGE_TYPE
-    IM_STORY_VIDEO = 30
+    IM_STORY_VIDEO = VIDEO_MESSAGE_TYPE
     IM_VOICE = 17
     IM_ENCRYPT_VOICE = 109
     IM_SHARE_AWEME = 8
@@ -185,7 +186,7 @@ class DouyinAPI:
     _HISTORY_HEADER_FIELDS = (
         'conversation_id', 'conversation_type', 'server_message_id',
         'index_in_conversation', 'conversation_short_id',
-        'message_type', 'message_type_name', 'aweme_url', 'local_image_url',
+        'message_type', 'message_type_name', 'aweme_url', 'local_image_url', 'local_video_url',
         'sender_uid', 'sender_sec_uid', 'sender_nickname', 'is_self', 'timestamp_ms',
     )
 
@@ -2569,7 +2570,10 @@ class DouyinAPI:
                 index_in_conversation,
             )
         # 本地补充的链接和发送者信息不参与去重。
-        local_fields = ('video_url', 'aweme_url', 'message_type_name', 'local_image_url', 'sender_nickname', 'is_self')
+        local_fields = (
+            'video_url', 'aweme_url', 'message_type_name', 'local_image_url', 'local_video_url',
+            'sender_nickname', 'is_self',
+        )
         original = {k: v for k, v in message.items() if k not in local_fields}
         return (
             'content',
@@ -2612,6 +2616,8 @@ class DouyinAPI:
         message['message_type_name'] = cls._HISTORY_TYPE_NAMES.get(kind) if isinstance(kind, int) else None
         if kind == cls.IM_STORY_PICTURE:
             message.setdefault('local_image_url', None)
+        elif kind == cls.IM_STORY_VIDEO:
+            message.setdefault('local_video_url', None)
         ordered = {key: message[key] for key in cls._HISTORY_HEADER_FIELDS if key in message}
         ordered.update(message)
         if 'content' in ordered:
@@ -2678,9 +2684,11 @@ class DouyinAPI:
         *,
         download_images: bool = False,
         image_counts: dict | None = None,
+        download_videos: bool = False,
+        video_counts: dict | None = None,
         **kwargs,
     ) -> list[dict]:
-        """增量导出指定会话历史消息，可将最近天数另存为独立文件，只读。"""
+        """增量导出指定会话历史消息，可分别启用所选时段的原图和原视频下载。"""
         if days is not None:
             days = int(days)
             if days < 1:
@@ -2748,9 +2756,11 @@ class DouyinAPI:
                 if isinstance(m.get('timestamp_ms'), (int, float)) and m['timestamp_ms'] >= cutoff_ms
             ]
 
+        # 筛选结果和累计历史共用消息对象，保存成功后两份 JSON 都能读到本地链接。
         if download_images:
-            # 筛选结果和累计历史共用消息对象，保存成功后两份 JSON 都能读到本地链接。
             export_private_images(selected, image_directory(output), counts=image_counts)
+        if download_videos:
+            export_private_videos(selected, auth, video_directory(output), counts=video_counts)
 
         DouyinAPI._write_private_history(output, history)
         if cutoff_ms is not None:
