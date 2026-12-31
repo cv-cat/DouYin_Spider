@@ -6,7 +6,6 @@ import os
 import time
 import uuid
 
-from dy_apis import douyin_api
 from utils.dy_util import (trans_cookies, generate_msToken, generate_dynamic_msToken,
                            generate_s_v_web_id)
 from utils.dtrait_profile import load_dtrait_profile
@@ -1137,6 +1136,7 @@ class DouyinAuth:
             return generate_fake_webid()
         self._webid_resolving = True
         try:
+            from dy_apis import douyin_api
             wid = douyin_api.DouyinAPI.get_device_id(self) or ""
         except Exception:
             wid = ""
@@ -1412,5 +1412,6 @@ class DouyinAuth:
 
     def get_uid(self):
         if self.uid is None:
+            from dy_apis import douyin_api
             self.uid = douyin_api.DouyinAPI.get_my_uid(self)
         return self.uid
